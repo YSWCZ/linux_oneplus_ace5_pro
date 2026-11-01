@@ -1,24 +1,146 @@
 # Linux for OnePlus Ace 5 Pro
 
-OnePlus Ace 5 Pro / PKR110 (`hummer`, Qualcomm SM8750) 的 Linux 内核适配源码，基于 Linux v7.2.9。仓库保留完整上游源码树。
+OnePlus Ace 5 Pro / PKR110（`hummer`，Qualcomm SM8750）的 Linux 适配与系统镜像构建工程。内核基于 Linux v7.2.9，保留完整上游源码树，并包含配套启动程序、固件、Mesa 修改和系统镜像构建功能。
 
-## 编译
+当前系统配置为 Ubuntu 26.10 ARM64。UEFI 仍由独立仓库维护，本工程读取已编译的 UEFI，生成包含 UEFI、Linux 内核、DTB 和 initramfs 的 Android `boot.img`。构建脚本不连接或刷写手机。
 
-在 Linux 主机上安装构建依赖。Ubuntu/Debian 示例：
+## 工程结构
+
+| 路径 | 内容 |
+| --- | --- |
+| `arch`、`drivers`、`sound` 等 | 内核源码及设备适配，保留上游目录结构 |
+| `build.py` | 统一的内核、系统和 boot 构建入口 |
+| `cfg.toml` | 系统版本、内核和 UEFI 输入、分区 UUID 及本地化配置 |
+| `dev/init` | initramfs 启动和硬件探测源码、模块清单、UFS 容量校验数据 |
+| `dev/mesa` | 固定上游版本、修改源码、ARM64 依赖清单与 Mesa 打包工具 |
+| `dev/qcom-adsp` | ADSP 固件 |
+| `dev/qcom-audio` | 高通平台音频拓扑及 SIA 功放数据 |
+| `dev/qcom-bt` | Qualcomm Atheros 蓝牙固件 |
+| `dev/qcom-gpu` | GPU 固件及其许可证、来源和校验记录 |
+| `dev/qcom-wifi` | Wi-Fi 固件及来源清单，无额外 firmware 父目录 |
+| `dev/firmware.sha256`、`dev/references.json` | 固件校验清单与适配来源记录 |
+| `tools/testing/ace5pro/test_build.py` | 构建入口回归测试 |
+| `out` | 内核、缓存、临时文件和镜像产物，不提交到 Git |
+
+`qcom-*` 表示高通平台对应功能的配套输入，并不表示所有文件均由高通提供；例如音频目录含 SIA 功放数据。`mesa` 是独立开源图形项目，`init` 是启动程序，不使用厂商前缀。
+
+## 构建环境
+
+使用 Linux x86_64 主机或 WSL；现有环境为 Ubuntu 26.10 / WSL。统一入口使用 `tomllib` 和 `hashlib.file_digest`，需要 **Python 3.11 或更新版本**。
+
+仅构建内核所需依赖（Ubuntu/Debian）：
 
 ```bash
 sudo apt install build-essential clang llvm lld bc bison flex libssl-dev libelf-dev python3
 ```
 
-构建脚本以 `LLVM=1 LLVM_IAS=1` 调用上游 Makefile，需要 PATH 中可用的 `clang`、`ld.lld` 及 `llvm-*` 工具链。已使用 Ubuntu Clang/LLD 22.1.8 验证。脚本本身使用 `Path.is_relative_to`，需要 Python 3.9 或更新版本。
+完整系统构建额外需要 ARM64 交叉工具链、rootfs 和 Mesa 打包依赖：
 
-仓库根目录只有一个构建入口：
+```bash
+sudo apt install git gcc-aarch64-linux-gnu g++-aarch64-linux-gnu libc6-dev-arm64-cross kmod e2fsprogs android-sdk-libsparse-utils qemu-user qemu-user-binfmt ubuntu-keyring meson ninja-build pkgconf glslang-tools libwayland-bin python3-mako python3-yaml python3-packaging sudo util-linux tar gpgv
+```
+
+内核使用 `ARCH=arm64 LLVM=1 LLVM_IAS=1`，需要 PATH 中可用的 `clang`、`ld.lld` 和 `llvm-*`；原内核工程使用 Clang/LLD 22.1.8 验证。完整 rootfs 构建需要联网、sudo 权限，以及启用且带 `F` 标志的 ARM64 binfmt 注册。`-nr` 不制作 rootfs、不下载系统包，但仍需要 `aarch64-linux-gnu-gcc`、`depmod`、`modinfo` 和 `llvm-strip` 来构建 initramfs 并暂存模块。
+
+### UEFI 输入
+
+将 [UEFI 仓库](https://github.com/AnyLaySys/uefi_oneplus_ace5_pro) 放在本仓库同级的 `uefi_oneplus_ace5_pro` 目录，并先生成对应的 RELEASE 产物：
+
+```bash
+cd ../uefi_oneplus_ace5_pro
+python3 build_uefi.py -d hummer -r RELEASE
+cd ../linux_oneplus_ace5_pro
+```
+
+UEFI 工具链和依赖按其仓库说明准备。`cfg.toml` 默认读取：
+
+```text
+out/kernel
+../uefi_oneplus_ace5_pro/hummer.img
+../uefi_oneplus_ace5_pro/Build/hummerPkg/RELEASE_CLANGPDB/FV/HUMMER_UEFI.fd
+../uefi_oneplus_ace5_pro/BootShim/BootShim.bin
+```
+
+内核路径相对于本仓库；UEFI 的 boot 模板、FD 与 BootShim 必须来自同一次匹配的构建，打包前会核对。`build.py` 不编译 UEFI；修改 UEFI 后需先在其仓库重新编译。
+
+## 构建方式
+
+以下命令均在本仓库根目录运行。
+
+### 完整构建
 
 ```bash
 python3 build.py
+python3 build.py -j 8
 ```
 
-默认通过 `O=out/kernel` 分离源码和产物，编译内核、hummer DTB，以及配置中启用的可加载模块：
+先编译内核、hummer DTB 和模块，再构建 Mesa、配置 Ubuntu rootfs、生成 initramfs，输出 boot、ext4 rootfs 和供 fastboot 使用的 Android sparse rootfs。
+
+默认 rootfs 缓存为 `out/ubuntu-rootfs`。不存在时创建并配置；已存在且包含包数据库时同步当前模块和配套数据后重新生成镜像，并非每次清空缓存重装系统。默认系统版本、Ubuntu Base 下载地址和校验值以 `cfg.toml` 为准，当前配置的 Base 来源为 26.10 beta。
+
+### 仅构建内核
+
+```bash
+python3 build.py -k
+python3 build.py -k -j 8
+python3 build.py -k --out out/debug
+```
+
+`-k` 只编译内核、DTB 和模块，不读取 `cfg.toml`，不需要 UEFI 或 rootfs 输入。默认输出为 `out/kernel`。
+
+全新输出目录会自动应用 `oneplus_ace5_pro_defconfig`；已有 `.config` 则保留，并执行 `olddefconfig` 更新配置。无需再手动初始化设备 defconfig。
+
+### 仅重新打包 boot
+
+```bash
+python3 build.py -nr
+```
+
+`-nr` / `--no-rootfs`：**复用已经编译好的内核、DTB 和模块，不调用内核编译**，只制作 initramfs 并打包 boot。不生成 rootfs，也不要求存在 rootfs 缓存。
+
+因此修改内核后先运行 `python3 build.py -k`，再运行 `python3 build.py -nr`。只修改 UEFI 时，先重编 UEFI，再运行 `-nr`。
+
+### 复用指定 rootfs
+
+```bash
+python3 build.py -r out/ubuntu-rootfs
+```
+
+`-r DIR` / `--rootfs DIR` 复用指定 rootfs，编译内核并同步模块、固件和系统配置，再生成系统及 boot 镜像。缓存目录必须位于本仓库 `out` 内，目录名以 `ubuntu-` 开头。此模式不是完整发行版升级入口。
+
+### 其他参数
+
+| 参数 | 含义 |
+| --- | --- |
+| `-j N` / `--jobs N` | 内核并行任务数，默认不超过 12 |
+| `--out DIR` | 内核输出/输入目录，必须是本仓库 `out` 的子目录；不改变镜像输出位置 |
+| `-b ID` / `--build-id ID` | 镜像构建标识，默认当前日期时间；只能使用 ASCII 字母、数字、点、下划线和连字符，首字符为字母或数字，最长 63 字符 |
+| 最后的可选位置参数 | 镜像输出父目录，默认 `out`，每次在其中创建新的构建标识目录 |
+
+```bash
+python3 build.py -nr --out out/debug
+python3 build.py -nr -b 26.11.1 out/releases
+```
+
+镜像模式默认从 `cfg.toml` 的 `inputs.kernel` 读取内核输出目录，`--out` 可覆盖；仅内核模式默认固定为 `out/kernel`。`-k` 不能与 rootfs、build-id 或镜像输出位置参数混用。
+
+内核构建沿用可由环境变量覆盖的 `KBUILD_BUILD_*` 默认值：用户 `hummer`、主机 `builder`、时间戳 `2026-10-09 00:00:00 +0000`、序号 `1`。这些值用于内核构建标识，不是镜像构建时间或镜像版本。
+
+## 缓存与产物
+
+所有默认缓存和产物均位于 `out`：
+
+| 路径 | 内容 |
+| --- | --- |
+| `out/kernel` | 内核 Image、设备树、`.ko` 模块及构建配置 |
+| `out/ubuntu-rootfs` | 默认可复用 rootfs 缓存 |
+| `out/downloads`、`out/apt-archives` | Ubuntu Base 和软件包缓存 |
+| `out/src/mesa` | 可再生的上游 Mesa 源码检出 |
+| `out/mesa` | Mesa 交叉构建、依赖和 `.deb` 包 |
+| `out/modules-*` | 与内核版本和内容哈希匹配的镜像模块暂存 |
+| `out/构建标识` | 每次镜像构建的产物、清单和日志 |
+
+内核主要产物：
 
 ```text
 out/kernel/arch/arm64/boot/Image
@@ -28,42 +150,49 @@ out/kernel/Module.symvers
 out/kernel/.config
 ```
 
-`modules.order` 是本次构建的模块清单。`.ko` 文件按上游构建系统的目录结构保留在输出树内，顶层分布为 `drivers/`（461）、`net/`（51）、`crypto/`（21）、`lib/`（9）、`fs/`（5）、`sound/`（3）、`arch/`（2）。
+完整镜像构建包含 `boot.img`、`initramfs.cpio.gz`、`rootfs.img`、`rootfs-fastboot.img`、`packages.tsv`、`manifest.json`、`SHA256SUMS` 和 `build.log`。`-nr` 不生成 rootfs 及其包清单。
+
+`out/latest` 指向最新成功的镜像构建，`out/boot.img` 等为快捷链接。仅打包 boot 时保留原有 rootfs 快捷链接的有效目标，不会把它们改指向没有 rootfs 的新目录。
+
+生成的 rootfs 为 UFS 上持久化读写的 ext4，配置 UUID 和 label 由 `cfg.toml` 决定，默认自动扩展文件系统。首次登录使用 GNOME Initial Setup，不预置用户名或密码。镜像构建不会执行任何手机刷写操作。
+
+## Mesa 与固件维护
+
+生成 rootfs 时自动构建并安装 `mesa-sm8750`。也可单独运行 Mesa 打包工具：
 
 ```bash
-python3 build.py -j 8
-python3 build.py --out out/debug
+python3 dev/mesa/build.py
 ```
 
-`--out` 必须位于本仓库 `out/` 目录内。脚本先执行 `olddefconfig`，因此**已有输出目录的 `.config` 会被保留**；脚本不会应用设备 defconfig。全新输出目录下 `olddefconfig` 会回落到上游通用 `arch/arm64/configs/defconfig`，得到的并不是本设备配置。要从未配置状态开始时，需要先手动应用设备配置：
+`dev/mesa/upstream.json` 固定 Mesa 上游提交，`dev/mesa/overlay` 保存实际修改源码；`dependencies.json` 固定 ARM64 依赖版本、下载地址和 SHA512。软件包输出为 `out/mesa/mesa-sm8750.deb`。不要在可再生的 `out/src/mesa` 中保存修改。
 
-```bash
-make O=out/kernel ARCH=arm64 LLVM=1 LLVM_IAS=1 LOCALVERSION= oneplus_ace5_pro_defconfig
-python3 build.py
-```
+工程目录名不改变驱动要求的运行时目录：蓝牙仍安装到 `/lib/firmware/qca`，Wi-Fi 到 `/lib/firmware/ath12k/PEACH/hw2.0`，GPU 到 `/lib/firmware/qcom`。固件内部文件名保持不变。
 
-默认固定构建用户 `hummer`、主机 `builder`、时间戳 `2026-10-09 00:00:00 +0000` 和构建序号 `1`（均为 `setdefault`，已有同名环境变量时不覆盖，需要修改时设置相应的 `KBUILD_BUILD_*`）。
+`dev/firmware.sha256` 是输入固件的校验清单，回归测试会逐项验证；更新固件时需同步更新清单。`dev/references.json` 及各目录已有的许可证、来源清单应随对应文件一并保留。
 
-脚本不下载软件包、不制作 rootfs 或 Android boot 镜像，也不连接或刷写手机。
+`dev/init/disks.txt` 不是日志或分区表，而是当前设备的六个 UFS 逻辑磁盘容量/4096 字节扇区校验数据。启动探测按容量和扇区大小匹配，不按表中标识字符串或参考磁盘名匹配；校验失败会停止进入系统。它会打包为 initramfs 内的 `/reference/disks.txt`，不可单独删除，不同存储容量版本需要相应数据。
 
 ## 设备源码
 
 | 路径 | 内容 |
 | --- | --- |
-| `arch/arm64/boot/dts/qcom/sm8750-oneplus-hummer.dts` | 正式设备树入口、硬件描述与内存保留 |
-| `arch/arm64/boot/dts/qcom/sm8750-oneplus-hummer-bringup.dtsi` | 当前通过启动验证的外设启用范围 |
+| `arch/arm64/boot/dts/qcom/sm8750-oneplus-hummer.dts` | 设备树入口、硬件描述与内存保留 |
+| `arch/arm64/boot/dts/qcom/sm8750-oneplus-hummer-bringup.dtsi` | 外设启用配置 |
 | `arch/arm64/boot/dts/qcom/sm8750-oneplus-hummer-display.dtsi` | 面板与显示链路 |
 | `arch/arm64/boot/dts/qcom/sm8750-oneplus-hummer-pmics.dtsi` | 板级 PMIC 配置 |
 | `arch/arm64/boot/dts/qcom/sm8750-oneplus-hummer-regulators.dtsi` | 电源约束 |
-| `arch/arm64/boot/dts/qcom/oplus_chg/` | 充电相关设备树片段 |
+| `arch/arm64/boot/dts/qcom/oplus_chg` | 充电相关设备树片段 |
 | `arch/arm64/configs/oneplus_ace5_pro_defconfig` | 设备构建配置 |
 
-相对压缩后的历史起点共有 284 个新增文件、64 个修改文件，主要集中在设备树、OPLUS 充电与电量计、ath12k、MSM 显示与面板、S3910 触控。
+内核适配涉及 PSCI 复位、RPMh、SM8750 interconnect、pmic_glink、ath12k WCN7861 上电与 QMI、MSM 显示/DSI/面板、OPLUS 充电与电量计、S3910 触控及启动诊断。
 
-内核改动涉及 PSCI 复位路径、RPMh、SM8750 interconnect、pmic_glink、ath12k WCN7861 上电与 QMI、MSM 显示/DSI/面板、OPLUS 充电与电量计、ramoops 持久化与启动诊断。上游基线提交为 `5fce161649b4d779d1b76d9fcd52dc77779774b8`（该提交不在本仓库历史中，仓库历史经过压缩，无法在此校验）。
+历史记录中的上游基线提交为 `5fce161649b4d779d1b76d9fcd52dc77779774b8`。当前仓库历史经过压缩，不包含该提交，无法在本仓库直接核验这一历史基线。
 
 ## 设备适配情况
-| 功能 | 状态 |
+
+以下为已有设备适配记录，不代表当前新生成镜像已完成全量实机回归：
+
+| 功能 | 原有记录 |
 | :--- | :---: |
 | CPU | ✅ |
 | GPU | ✅ |
@@ -77,3 +206,17 @@ python3 build.py
 | 闪光灯 | ✅ |
 | 扬声器 | ✅ |
 | 麦克风 | ✅ |
+
+## 验证与源码保存
+
+```bash
+python3 -B tools/testing/ace5pro/test_build.py
+```
+
+当前 9 组回归覆盖参数与模式分派、构建锁、内核配置初始化/保留、路径约束、固件校验及 Git 可见性、UFS 数据格式、boot payload、全新/复用 rootfs 的模拟流程和输出链接。
+
+当前入口已实际完成 `-k` 内核构建和 `-nr` boot 打包，验证了内核、模块、UEFI 与 boot payload；目录命名调整前后生成的 initramfs 逐字节相同。完整 rootfs 流程只做了模拟测试，**尚未在当前入口重新制作完整 rootfs，也未对新镜像进行实机启动验证**。
+
+提交根目录构建文件、完整内核源码、`dev` 配套输入和回归测试。`out`、缓存及 Python 字节码不提交；必需的 `.bin` / `.elf` 已有 `dev` 范围的忽略例外，不应遗漏。许可证和来源记录随对应文件保存；校验清单不替代各文件的再分发授权。
+
+Windows on ARM 适配和 UEFI 分别在独立工程中维护。
