@@ -1,0 +1,44 @@
+name: build-hummer-kernel
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/**'
+
+jobs:
+  kernel:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang lld llvm bc bison flex \
+            libssl-dev libelf-dev python3 git kmod cpio gcc-aarch64-linux-gnu \
+            libncurses-dev rsync zstd
+          clang --version | head -2
+          ld.lld --version | head -1
+
+      - name: Build kernel + dtb + modules
+        run: python3 build.py -k -j 4
+
+      - name: Collect artifacts
+        if: always()
+        run: |
+          mkdir -p out/artifact
+          cp -v out/kernel/arch/arm64/boot/Image out/artifact/ || true
+          cp -v out/kernel/arch/arm64/boot/dts/qcom/sm8750-oneplus-hummer.dtb out/artifact/ || true
+          cp -v out/kernel/.config out/artifact/kernel.config || true
+          find out/kernel -name '*.ko' -exec cp -v {} out/artifact/ \; 2>/dev/null || true
+          ls -l out/artifact || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hummer-kernel
+          path: out/artifact/**
+          if-no-files-found: warn
